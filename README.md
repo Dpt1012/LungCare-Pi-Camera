@@ -1,8 +1,8 @@
 # LungCare Pi Camera
 
-**A low-cost, offline prototype that segments suspected abnormal regions on lung CT slices using a Raspberry Pi 4, with no GPU.**
+**An offline, low-cost screening prototype on Raspberry Pi 4 that segments suspected abnormal regions on CT films and on-screen scans captured by camera, with no GPU or internet connection required.**
 
-LungCare Pi Camera photographs a CT slice from film or a screen, or reads an existing image or DICOM file. It then runs a 2D segmentation model on the Pi's CPU and saves an overlay, a mask, pixel scores, and the position of each suspected region.
+Point the camera at a CT slice on film or a screen, and LungCare Pi Camera photographs it, runs a 2D segmentation model on the Pi's CPU, and saves a mask overlay with the position of each suspected region. It can repeat this automatically, one image after another, until stopped. It also reads existing image and DICOM files.
 
 > **Research and education only.** This is not a medical device and has not been clinically validated. A marked region is not a diagnosis, and an empty mask does not rule out disease.
 
@@ -30,8 +30,10 @@ LungCare Pi Camera photographs a CT slice from film or a screen, or reads an exi
 
 ## 1. Features
 
-- **Runs offline:** images are processed on the device, with no cloud service.
-- **CPU-only inference:** supports TorchScript and ONNX models.
+- **Runs offline:** after setup, images are processed on the device, with no internet connection or cloud service.
+- **Multi-threaded CPU inference:** runs TorchScript and ONNX models without a GPU, with a configurable number of threads.
+- **Automated repeated capture:** photographs and analyzes one CT image after another at a chosen interval.
+- **Mask overlays:** marks each suspected region in red on the original image.
 - **Three image sources:** camera captures, PNG/JPEG/BMP files, and CT DICOM slices.
 - **Region of interest:** limits analysis to the CT slice and ignores borders, text, and toolbars.
 - **Located results:** reports a bounding box and area for every connected region.
@@ -61,6 +63,31 @@ Camera capture          PNG / JPEG / BMP          CT DICOM slice
                  Overlay, mask, scores, and JSON report
 ```
 
+### Technology stack
+
+| Component | Technology | Role |
+| --- | --- | --- |
+| Device | Raspberry Pi 4, 64-bit OS | Capture, inference, and storage |
+| Image processing | OpenCV, NumPy | Decoding, cropping, resizing, overlays, and region analysis |
+| Medical imaging | pydicom | DICOM reading and Hounsfield unit conversion |
+| Inference | PyTorch TorchScript or ONNX Runtime | CPU execution of the segmentation model |
+| Camera interface | External command through `subprocess` | Works with different camera drivers |
+
+### Data shapes
+
+The table follows one camera image through the pipeline with the example configuration:
+
+| Stage | Data type | Shape |
+| --- | --- | --- |
+| Loaded image | `float32`, 0 to 1 | `[H, W, 3]` |
+| Cropped region | `float32`, 0 to 1 | `[h, w, 3]` |
+| Model input | `float32`, normalized | `[1, 1, 256, 256]` |
+| Model output | Logits | `[1, 1, 256, 256]` for a full-resolution model |
+| Restored scores | `float32`, 0 to 1 | `[H, W]` |
+| Final mask | `uint8`, 0 or 1 | `[H, W]` |
+
+Here, `H x W` is the original image size and `h x w` is the size of the region of interest. Because scores return to the original coordinates, every mask and bounding box lines up with the source image.
+
 ### Processing steps in detail
 
 1. **Load.** Photos must be readable 8-bit grayscale or three-channel images. Images with an alpha channel are rejected rather than converted silently. DICOM pixels are converted to Hounsfield units (HU).
@@ -83,7 +110,22 @@ value = clip((HU - low) / window_width, 0, 1)
 
 With the example center of -600 and width of 1500, the window covers -1350 to 150 HU. This is a sample setting, not a standard for every model.
 
-Images are processed one at a time. In repeated camera mode, the program captures an image, finishes analyzing it, waits for the chosen interval, and then captures the next one.
+### Execution and threading
+
+Images are processed one at a time. In repeated camera mode, each cycle runs in this order:
+
+```text
+capture -> load -> crop and normalize -> infer -> save results -> wait -> next capture
+```
+
+The model is loaded once at startup and reused, so later images avoid the loading cost. Parallel work happens inside the model runtime, where the `threads` setting controls how many CPU threads share each operation:
+
+| Runtime | Setting |
+| --- | --- |
+| TorchScript | `torch.set_num_threads(threads)` |
+| ONNX Runtime | `intra_op_num_threads = threads`, `inter_op_num_threads = 1` |
+
+Processing in sequence keeps only one image in the pipeline at a time and ensures that each result belongs to the image just captured. It also means the prototype does not provide a live video preview.
 
 ## 3. Hardware
 
@@ -220,6 +262,8 @@ Run it:
 ```bash
 python trace_model.py
 ```
+
+This model has about 19.4 million parameters, so its weights alone need roughly 77 MB in `float32`. Memory use during inference is higher.
 
 Then set `"mean": [0.5]` and `"std": [0.5]` in `config.json`, and keep the size at 256 x 256.
 

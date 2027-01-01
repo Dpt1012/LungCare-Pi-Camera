@@ -1,251 +1,553 @@
-# Lung CT Slice Segmentation on Raspberry Pi 4 + OV5642
+# LungCare Pi Camera
 
-This is a research program that runs a 2D CNN segmentation model on the CPU. The
-input is individual DICOM CT slices, or JPEG/PNG photos of a CT slice. The output
-is a binary mask, an image with the model's predicted region highlighted in red,
-a score map, and a JSON file for each image.
+**A low-cost, offline prototype that segments suspected abnormal regions on lung CT slices using a Raspberry Pi 4, with no GPU.**
 
-**No trained model is included.** Lesion-detection ability cannot be determined
-from the name "CNN segmen" alone. You need the weights file, the exact
-architecture code, the meaning of the foreground class, and the preprocessing
-pipeline used during training.
-A model that segments the whole lung does not automatically become a model that
-segments lung nodules/tumors. The red mask is only the region the model
-predicted, not a confirmation of cancer. An empty mask does not rule out
-disease; pixel scores are not cancer probabilities.
+LungCare Pi Camera photographs a CT slice from film or a screen, or reads an existing image or DICOM file. It then runs a 2D segmentation model on the Pi's CPU and saves an overlay, a mask, pixel scores, and the position of each suspected region.
 
-## 1. OV5642 and CT images
+> **Research and education only.** This is not a medical device and has not been clinically validated. A marked region is not a diagnosis, and an empty mask does not rule out disease.
 
-The OV5642 captures visible light from film on a lightbox or from a screen
-displaying the CT; the camera does not perform a CT scan of the body. Use the
-original DICOM whenever available.
-Photographed images do not carry reliable HU values or mm/pixel scale from the
-original CT.
+## Contents
 
-The sensor name OV5642 alone does not identify the board/driver. This version
-connects to the camera through **a command that captures one JPEG using the
-active driver**; it does not assume `cv2.VideoCapture(0)` can read over SPI. No
-SPI driver or OV5642 register table is included, as none has been verified on
-your module.
+- [1. Features](#1-features)
+- [2. How it works](#2-how-it-works)
+- [3. Hardware](#3-hardware)
+- [4. Installation](#4-installation)
+- [5. Preparing a model](#5-preparing-a-model)
+- [6. Configuration](#6-configuration)
+- [7. Processing image files](#7-processing-image-files)
+- [8. Using the camera](#8-using-the-camera)
+- [9. Output](#9-output)
+- [10. Design choices](#10-design-choices)
+- [11. Testing](#11-testing)
+- [12. Project structure](#12-project-structure)
+- [13. Troubleshooting](#13-troubleshooting)
+- [14. Privacy](#14-privacy)
+- [15. Limitations](#15-limitations)
+- [16. Roadmap](#16-roadmap)
+- [17. Related project](#17-related-project)
+- [18. References](#18-references)
+- [19. Author](#19-author)
 
-If you are using an ArduCAM Mini OV5642 with FIFO, SPI is needed to transfer
-images and I2C is usually needed to configure the sensor. Check the schematic of
-your exact board and driver before wiring, especially voltage and the CS pin. Do
-not treat a bare DVP OV5642 as an SPI camera.
-The legacy ArduCAM driver referenced below has BCM2835/2836 configurations; do
-not assume it runs unmodified on a Pi 4 or current Raspberry Pi OS.
+## 1. Features
 
-The camera image must contain **a single slice**, be straight, in focus, free of
-glare, correctly oriented, and have no UI/text inside the region fed to the
-network. If you photograph an entire film sheet with multiple panels, select an
-ROI for each panel or crop them separately first. `--roi X Y W H` selects a fixed
-rectangle; it does not correct perspective or find film panels automatically.
-A model trained on DICOM should not be assumed suitable for photographed images;
-it must be trained/evaluated on data acquired the same way.
+- **Runs offline:** images are processed on the device, with no cloud service.
+- **CPU-only inference:** supports TorchScript and ONNX models.
+- **Three image sources:** camera captures, PNG/JPEG/BMP files, and CT DICOM slices.
+- **Region of interest:** limits analysis to the CT slice and ignores borders, text, and toolbars.
+- **Located results:** reports a bounding box and area for every connected region.
+- **Repeatable output:** records the settings plus a fingerprint of the model and image for each run.
+- **Safe input handling:** rejects unsupported DICOM files and invalid model output instead of guessing.
 
-## 2. Installation on Pi 4
+## 2. How it works
 
-Prefer Raspberry Pi OS **64-bit**, with Python 3.11–3.13 for the TorchScript path
-(the TorchScript API is deprecated; do not choose Python 3.14 for deploying this
-path).
-Create the environment:
+```text
+Camera capture          PNG / JPEG / BMP          CT DICOM slice
+      |                        |                         |
+      +-----------+------------+               Convert to HU and
+                  |                            apply CT window
+                  |                                      |
+                  +------------------+-------------------+
+                                     |
+                         Crop to region of interest
+                                     |
+                          Resize and normalize
+                                     |
+                        2D segmentation model (CPU)
+                                     |
+                      Pixel scores -> threshold -> mask
+                                     |
+                       Find connected 2D regions
+                                     |
+                 Overlay, mask, scores, and JSON report
+```
+
+### Processing steps in detail
+
+1. **Load.** Photos must be readable 8-bit grayscale or three-channel images. Images with an alpha channel are rejected rather than converted silently. DICOM pixels are converted to Hounsfield units (HU).
+2. **Crop.** The region of interest is cut from the full-resolution image before resizing, so the slice uses as much of the model input as possible.
+3. **Resize.** The crop is stretched to the model's input size with bilinear interpolation. Aspect ratio is not preserved.
+4. **Normalize.** Pixels are scaled to 0-1, then transformed with `(pixel - mean) / std` for each channel. Three-channel input uses RGB order.
+5. **Infer.** The model receives one `float32` tensor in `[1, C, H, W]` order.
+6. **Decode.** Logits pass through a sigmoid. Probability output is checked to be between 0 and 1. NaN or infinite values stop the run.
+7. **Restore.** Scores are resized back to the crop and placed in their original position. Everything outside the region of interest is set to 0.
+8. **Threshold.** Pixels with a score equal to or above `threshold` form the mask. DICOM padding pixels are always excluded.
+9. **Locate.** Connected pixels, including diagonal neighbors, are grouped into regions. Each region gets a bounding box and an area.
+
+### DICOM conversion
+
+```text
+HU    = stored_pixel x RescaleSlope + RescaleIntercept
+low   = window_center - window_width / 2
+value = clip((HU - low) / window_width, 0, 1)
+```
+
+With the example center of -600 and width of 1500, the window covers -1350 to 150 HU. This is a sample setting, not a standard for every model.
+
+Images are processed one at a time. In repeated camera mode, the program captures an image, finishes analyzing it, waits for the chosen interval, and then captures the next one.
+
+## 3. Hardware
+
+| Part | Notes |
+| --- | --- |
+| Raspberry Pi 4 | 64-bit Raspberry Pi OS |
+| Camera | OV-series module, such as OV5642, with a working capture command |
+| CT source | Film on a lightbox, or a CT slice on a screen |
+| Stand or mount | Keeps the camera steady and parallel to the image |
+
+A camera is optional. The program can also process existing files, including on an ordinary computer.
+
+### Camera connection
+
+"OV5642" names the image sensor, not the whole board. Modules with the same sensor can use different connections:
+
+- An **ArduCAM Mini OV5642** usually needs SPI for image data and I2C for sensor settings.
+- Other OV5642 boards may use a different interface.
+
+Check the schematic of the exact board before wiring it, especially the voltage and the chip-select (CS) pin. A bare DVP OV5642 is not an SPI camera.
+
+Camera drivers and OV5642 register tables are not included in this repository. The older ArduCAM examples listed in the references target BCM2835/2836 boards and may not run unchanged on a Raspberry Pi 4 or a current version of Raspberry Pi OS. `cv2.VideoCapture(0)` should not be expected to read an SPI camera.
+
+### What the camera can and cannot capture
+
+The camera records visible light from film or a screen. It does not perform a CT scan. A photograph has no reliable HU values or millimeter scale, so the original DICOM file is always the better input when it is available.
+
+## 4. Installation
+
+Use **Python 3.11, 3.12, or 3.13**.
+
+### 1. Clone the repository
 
 ```bash
-cd pi4_ct_seg
+git clone https://github.com/Dpt1012/LungCare-Pi-Camera.git
+cd LungCare-Pi-Camera
+```
+
+### 2. Create a virtual environment
+
+```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
 ```
 
-Choose one runtime:
+### 3. Install the packages
 
 ```bash
-# To run a TorchScript .pt:
-python -m pip install torch
-
-# Or, if you have exported an ONNX model:
-python -m pip install onnxruntime
+pip install -r requirements.txt
 ```
 
-The wheel must match your Python version and Linux ARM64. If pip reports no
-wheel available, use a Python/runtime combination supported by the vendor; do
-not install x86 wheels on the Pi. No FPS speed is promised: measure it directly
-with your model. Start at 256x256 only if that matches training, use
-`threads=2`, and process one slice at a time to limit RAM. Downscaling images
-may lose small nodules.
+### 4. Install one model runtime
 
-## 3. The CNN .pt file
-
-The application loads **TorchScript**, not an arbitrary `state_dict` directly.
-If your current file is a PyTorch checkpoint, export it on the training machine
-using the same code/library versions:
+For TorchScript:
 
 ```bash
-python export_pt.py --checkpoint best.pt \
+pip install "torch==2.13.0"
+```
+
+For ONNX:
+
+```bash
+pip install onnxruntime
+```
+
+Newer PyTorch releases have removed `torch.jit.script`, which the export tool and tests use, so the version above is pinned. Python 3.11 is the minimum because the program uses `hashlib.file_digest`.
+
+Packages on the Pi must match both the Python version and Linux ARM64. Packages built for x86 computers will not work.
+
+### Memory and speed
+
+- Start with 256 x 256 only if the model was trained at that size.
+- Start with `threads: 2`, then measure other values on the device.
+- Process one slice at a time to limit memory use.
+- Reducing the image size is faster, but it can erase small nodules.
+
+No frame rate is promised. Time depends on the model, its input size, and the temperature of the Pi.
+
+## 5. Preparing a model
+
+**No trained model is included in this repository.** You need weights trained for lung nodule or tumor segmentation, together with their architecture and preprocessing settings.
+
+### Model requirements
+
+| | Requirement |
+| --- | --- |
+| Input | `float32` tensor, shape `[1, C, H, W]`, where C is 1 or 3 |
+| Output | One tensor, shape `[1, 1, h, w]` |
+| Output class | Suspected lesion or nodule |
+| Output values | Logits or probabilities |
+
+Classification, YOLO, 3D, and multi-class models are not supported directly. A model that segments the whole lung will not find nodules.
+
+### Option A: use the LungCare FPN EfficientNet-B4 model
+
+[AI LungCare](https://github.com/Dpt1012/LungApp-Project) uses an FPN model with an EfficientNet-B4 encoder. This encoder cannot be exported with `export_pt.py`, so it is traced instead.
+
+Install the matching packages:
+
+```bash
+pip install "segmentation-models-pytorch==0.3.3" "timm==0.9.2" "torchvision==0.28.0"
+```
+
+Save this as `trace_model.py`:
+
+```python
+import torch
+import segmentation_models_pytorch as smp
+
+# Only load a checkpoint that you trust.
+checkpoint = torch.load(
+    "fpn_efficientnet_b4_gpu_p100_optimized_best.pt",
+    map_location="cpu",
+    weights_only=False,
+)
+state = checkpoint.get("model_state_dict", checkpoint)
+
+model = smp.FPN(
+    "efficientnet-b4", encoder_weights=None, in_channels=1, classes=1
+)
+model.load_state_dict(state)
+model.encoder.set_swish(memory_efficient=False)
+model.eval()
+
+with torch.inference_mode():
+    traced = torch.jit.trace(model, torch.zeros(1, 1, 256, 256))
+
+traced.save("model_scripted.pt")
+```
+
+Run it:
+
+```bash
+python trace_model.py
+```
+
+Then set `"mean": [0.5]` and `"std": [0.5]` in `config.json`, and keep the size at 256 x 256.
+
+### Option B: export another PyTorch model
+
+`export_pt.py` converts a checkpoint to TorchScript when the architecture supports scripting:
+
+```bash
+python export_pt.py \
+  --checkpoint best.pt \
   --factory my_network:UNet \
   --kwargs '{"in_channels":1,"out_channels":1}' \
-  --config config.example.json --out model_scripted.pt
+  --config config.json \
+  --out model_scripted.pt
 ```
 
-`my_network:UNet` and the parameters above are only **example architecture
-names**. Replace them with your real module/class/parameters, and place that
-module in the current directory or on the Python path.
-The script supports a plain state_dict or a dict with a `state_dict`/
-`model_state_dict` key, loads strictly, and exports with `torch.jit.script`.
-Checkpoints in other formats, with a `module.` prefix, or models that cannot be
-scripted need adjustments based on the training code. The architecture is never
-guessed from the .pt file.
+`my_network:UNet` is an example. Replace it with the module and class used in training. Its module must be in the current folder or on the Python path.
 
-Model contract supported by the application:
+The export tool:
 
-- Input: one float32 NCHW tensor `[1,C,H,W]`, C=1 or 3; C=3 uses RGB order.
-- Output: one tensor `[1,1,h,w]` for the **suspected lesion/nodule** class.
-- If the output is logits, the application applies sigmoid; if the output is
-  already sigmoided, set `output_kind="probabilities"`. Not directly supported:
-  2-class softmax logits, tuple/dict outputs, 3D/2.5D models, YOLO, or
-  lung-only models.
-- The network must work with the **stretch resize** and normalization below. If
-  training used letterboxing, z-score, CLAHE, or a different window, modify the
-  preprocessing to match that pipeline before trusting the results.
+- accepts a plain state dictionary, or one stored under `state_dict` or `model_state_dict`
+- loads weights strictly, so missing or unexpected layers cause an error
+- refuses to open a whole pickled model
+- converts the model with `torch.jit.script`
+- compares the original and exported models on two inputs before saving
 
-## 4. Configuration matching training
+Checkpoints whose layer names start with `module.` need that prefix removed first. The architecture is never guessed from the weights file. Use the same code and library versions as in training.
 
-Copy `config.example.json` to `config.json` and edit:
+### Option C: use ONNX
 
-| Field | Meaning |
-|---|---|
-| engine | `torchscript` or `onnx` |
-| source_kind | `photo` for 8-bit/camera images, `dicom` for original CT |
-| height, width | Network input size |
-| channels | 1 grayscale or 3 RGB |
-| mean, std | One value per channel: `(pixel_0_1 - mean) / std` |
-| output_kind | `logits` or `probabilities` |
-| threshold | Pixel score threshold; 0.5 is only a sample value, choose it on validation data |
-| window_center, window_width | HU window for DICOM; ignored for camera images |
-| threads | Number of CPU threads for the runtime |
+Provide an ONNX model that meets the requirements above and set `"engine": "onnx"`.
 
-DICOM: `HU = pixel * RescaleSlope + RescaleIntercept`, then
-`clip((HU - (center - width/2)) / width, 0, 1)`. The default center=-600,
-width=1500 is a sample configuration, not a standard for every model.
-Pixel padding is excluded from the mask. Enhanced/multiframe DICOM, flagged
-localizers, non-CT data, or data missing rescale values are rejected.
-Compressed DICOM may require an additional pydicom decoder depending on the
-TransferSyntax; a read error is never treated as "no lesion found". Axial
-slices are not yet filtered automatically by orientation; the input folder must
-contain the correct series/plane as used in training.
+## 6. Configuration
 
-## 5. Running on a folder of images/slices
+Create your configuration from the example:
 
-8-bit PNG/JPEG images, with `source_kind=photo`:
+```bash
+cp config.example.json config.json
+```
+
+| Setting | Example | Meaning |
+| --- | --- | --- |
+| `engine` | `torchscript` | `torchscript` or `onnx` |
+| `source_kind` | `photo` | `photo` for 8-bit images and the camera, or `dicom` |
+| `height`, `width` | `256`, `256` | Model input size |
+| `channels` | `1` | 1 for grayscale or 3 for RGB |
+| `resize` | `stretch` | The only supported resize method |
+| `mean`, `std` | `[0.0]`, `[1.0]` | Normalization, with one value per channel |
+| `output_kind` | `logits` | `logits` or `probabilities` |
+| `threshold` | `0.5` | Minimum pixel score included in the mask |
+| `window_center` | `-600` | Center of the CT window, for DICOM only |
+| `window_width` | `1500` | Width of the CT window, for DICOM only |
+| `threads` | `2` | CPU threads used for inference |
+
+These settings must match the model's training setup. A wrong normalization or CT window can produce a believable but meaningless mask. Choose the threshold using validation data.
+
+If training used letterboxing, z-score normalization, CLAHE, or another CT window, change the preprocessing code to match before trusting any result.
+
+## 7. Processing image files
+
+### One image
 
 ```bash
 python segment.py --model model_scripted.pt --config config.json \
-  --out results batch input_photos
+  --out results batch ct_slice.png
 ```
 
-Select only one slice region in a larger image (pixel coordinates of the
-original image):
+### A folder
 
 ```bash
 python segment.py --model model_scripted.pt --config config.json \
-  --out results --roi 100 80 600 600 batch input_photos
+  --out results batch input_images
 ```
 
-DICOM: change `source_kind` to `dicom` and match the preprocessing parameters to
-the model:
+### Only part of the image
+
+Give the region as `X Y WIDTH HEIGHT`, in pixels of the original image:
+
+```bash
+python segment.py --model model_scripted.pt --config config.json \
+  --out results --roi 100 80 600 600 batch input_images
+```
+
+### DICOM slices
+
+Set `"source_kind": "dicom"` in `config.json`, then run:
 
 ```bash
 python segment.py --model model_scripted.pt --config config.json \
   --out results batch input_dicom
 ```
 
-You can replace the folder with a path to a single file. DICOM folders are read
-recursively, including files without extensions; use a folder containing only
-the series to process. The output folder must be outside the input folder. The
-program processes each slice independently: it does not sort by anatomical
-position, reconstruct a 3D volume, or count unique tumors across slices. One
-lesion may appear in multiple slices.
+Use a folder that contains only the series to process. The output folder must be outside the input folder.
 
-## 6. Capturing from the OV5642 and segmenting
+**Accepted:** single-frame, monochrome CT DICOM files with a linear rescale to Hounsfield units.
+**Rejected:** localizers, multi-frame files, non-CT images, and files without rescale values.
 
-First confirm your board's driver can capture **one image**, save it as JPEG,
-and exit with code 0 once written. Create `capture_command.json` containing an
-argv array. Example of the wrapper interface you need to provide:
+More details:
+
+- DICOM folders are read recursively, including files without an extension.
+- Compressed files may need an additional pydicom decoder. A reading error is reported as a failure, never as "no region found".
+- Slices are not filtered by orientation. Use the same plane as in training.
+- Slices are not sorted by position or combined into a 3D volume.
+- Padding pixels are removed from the mask.
+- `MONOCHROME1` display inversion is ignored because the program works with HU values.
+
+## 8. Using the camera
+
+### 1. Create a capture command
+
+The program works with any camera that has a command which takes one picture, saves it as a JPEG, and exits. Put that command in `capture_command.json`, with `{output}` where the file path belongs.
+
+For a camera supported by `rpicam-apps`:
+
+```json
+["rpicam-still", "-n", "-o", "{output}"]
+```
+
+For a module with its own driver:
 
 ```json
 ["/home/pi/ov5642_driver/capture_one", "--output", "{output}"]
 ```
 
-**The path/program and `--output` flag above are examples, not a driver included
-in this package.** Replace them entirely with the real command for your
-driver/module. If the driver only streams, you need a wrapper that grabs exactly
-one JPEG frame and exits.
-The application passes a temporary file path via `{output}`, runs the command
-without a shell, and waits up to 30 seconds. Do not use pipes, `sudo`, or
-GUI-launching commands in this JSON. The account running the program needs
-SPI/I2C permissions as described in the driver's instructions.
+The second path is an example. Replace it with the real command for your module, and test the command on its own first.
+
+The command must:
+
+- contain `{output}`, which the program replaces with a temporary file path
+- write one complete JPEG to that path, then exit with code 0
+- finish before the timeout
+
+It runs without a shell, so pipes, redirection, and `~` do not work. Do not use `sudo` or a command that opens a window. The user running the program needs permission to use SPI and I2C if the module requires them. If a driver can only stream video, write a small wrapper that saves one frame and exits.
+
+### 2. Capture one image
 
 ```bash
-# Capture/process one image:
 python segment.py --model model_scripted.pt --config config.json \
   --out results capture --command-json capture_command.json
+```
 
-# Loop until Ctrl+C; change the CT slice before each capture:
+### 3. Capture repeatedly
+
+```bash
 python segment.py --model model_scripted.pt --config config.json \
   --out results --roi 100 80 600 600 \
   capture --command-json capture_command.json --count 0 --interval 3
 ```
 
-The interval is counted after capture and inference finish; it is not an FPS
-guarantee. The program does not yet control a film-moving mechanism or advance
-slices on a screen automatically.
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--count` | `1` | Number of images, or `0` to continue until Ctrl+C |
+| `--interval` | `2` | Seconds to wait after each image is processed |
+| `--timeout` | `30` | Maximum seconds allowed for each capture |
 
-## 7. Outputs and limitations
+The interval starts after capture and analysis finish, so it is not a frame rate. Change the CT slice before the next capture. The program does not move film or change slices on a screen.
 
-Each image gets a folder named by the SHA256 of the input content, containing:
+### Taking a usable picture
 
-- `overlay.png`: the image with the red region and a research label.
-- `mask.png`: same size as the source image; 0 background, 255 foreground.
-- `score.npy`: float32 scores after sigmoid, same size as the image, 0 outside the ROI.
-- `result.json`: config, model/image fingerprints, ROI, 2D connected regions,
-  bounding boxes, and pixel areas. Area in mm² is only available for DICOM with
-  PixelSpacing.
+- For a film sheet with several panels, crop each panel or run each one with its own region of interest.
+- Show one CT slice at a time.
+- Keep the camera parallel to the film or screen.
+- Avoid reflections, shadows, and blur.
+- Keep text, rulers, and window borders outside the region of interest.
+- Use the original DICOM file when it is available.
 
-`batch_status.json` reports failed files, and the exit code is non-zero if any
-errors occurred; an empty mask after successful inference is a distinct state.
-Small components are not filtered by default, to avoid silently discarding small
-nodules. The number of connected regions is not the number of cancers.
-Identical images write to the same folder; use a new `--out` for each model or
-configuration change to keep earlier results.
+## 9. Output
 
-Processing is local; images are not uploaded anywhere. Original DICOM files are
-not modified. Hashing file names is not full de-identification: camera images
-may still contain patient text/names.
-Temporary captures in capture mode are deleted after processing; only the
-outputs above are kept.
+Each image gets its own folder, named by the SHA-256 fingerprint of its content:
 
-Before any use beyond experimentation, evaluate on a held-out patient set:
-Dice/IoU for masks, per-lesion sensitivity, and false positives per scan.
-Compare against radiologists, check the camera/DICOM data domain, and measure
-time/RAM on a real Pi.
-This package has not been clinically validated and must not be used on its own
-to make treatment decisions.
+```text
+results/
+├── 793feb5c11c6.../
+│   ├── overlay.png     Original image with the predicted region in red
+│   ├── mask.png        Black background, white predicted region
+│   ├── score.npy       Model score for every pixel
+│   └── result.json     Settings, regions, and processing time
+└── batch_status.json   Summary of successful and failed files (batch mode)
+```
 
-## 8. Software tests
+Shortened example of `result.json`:
+
+```json
+{
+  "status": "inference_completed",
+  "diagnosis": null,
+  "roi_xywh": [100, 80, 600, 600],
+  "region_count_2d": 1,
+  "regions": [
+    {
+      "bbox_xywh_px": [312, 245, 38, 34],
+      "area_px": 870
+    }
+  ],
+  "processing_seconds": 4.2
+}
+```
+
+The numbers above only show the format. They are not a measured result.
+
+- `bbox_xywh_px` is the left edge, top edge, width, and height of a region.
+- `area_mm2` is added for DICOM files that include pixel spacing.
+- `region_count_2d` counts separate areas on one slice. It is not a tumor count.
+- Scores are model outputs, not the probability of cancer.
+
+### File details
+
+| File | Format |
+| --- | --- |
+| `overlay.png` | Full-size image, with the region blended in red and a "Research only" label |
+| `mask.png` | Full-size 8-bit image, where 0 is background and 255 is a predicted region |
+| `score.npy` | Full-size `float32` array of scores from 0 to 1 |
+| `result.json` | Settings, model and image fingerprints, region of interest, regions, pixel spacing, and processing time |
+| `batch_status.json` | Number of files, number of failures, and each error message |
+
+`processing_seconds` covers inference, region analysis, and saving the images. It does not include camera capture, image loading, or model loading.
+
+In batch mode, one failed file does not stop the others. The program returns exit code 1 if any file failed and 0 if all succeeded. A successful run with an empty mask is not a failure.
+
+Processing the same image again overwrites its earlier result. Use a new output folder when changing the model or settings.
+
+## 10. Design choices
+
+**Local processing.** Medical images stay on the device, and the prototype can work without an internet connection after setup.
+
+**Separate camera command.** OV-series boards use different drivers. Calling an external command keeps the analysis code independent of one board.
+
+**Explicit model settings.** Preprocessing is never guessed from the model file, because an incorrect guess could silently change the result.
+
+**No hidden size filter.** Small regions are kept, so a small nodule is not removed without notice. This can increase false positives.
+
+**Visible failures.** A failed file is reported separately from a successful run that found no region.
+
+## 11. Testing
 
 ```bash
+cd LungCare_Pi_Camera
 python -m unittest discover -s tests -v
 ```
 
-Tests use synthetic models/data to check TorchScript inference, ROI alignment,
-DICOM rescaling, pixel padding, and rejection of invalid outputs. The synthetic
-model only tests the code and must not be used to detect disease.
+The four tests cover:
 
-## References
+- TorchScript inference, region-of-interest alignment, and the JSON report
+- Sigmoid conversion and rejection of invalid model output
+- Checkpoint export and the camera capture command, using a simulated camera
+- DICOM conversion, pixel padding, and rejection of multi-frame files
 
-- ArduCAM SPI reference: https://github.com/ArduCAM/RaspberryPi/tree/master/SPI_Camera
-- pydicom pixel data: https://pydicom.github.io/pydicom/stable/guides/user/working_with_pixel_data.html
-- ONNX Runtime ARM64/Python: https://onnxruntime.ai/docs/get-started/with-python
-- PyTorch TorchScript: https://docs.pytorch.org/docs/stable/jit.html
-- Lung nodule information: https://www.cancer.org/cancer/types/lung-cancer/detection-diagnosis-staging/lung-nodules.html
+The tests use synthetic data. They check the software, not its ability to detect disease.
+
+### Evaluating a real model
+
+Before any use beyond experimentation, test the full system on patients who were not used in training:
+
+| Measure | Question it answers |
+| --- | --- |
+| Dice and IoU | How closely does the mask match the expert outline? |
+| Sensitivity per lesion | How many real lesions were found? |
+| False positives per scan | How many healthy areas were marked? |
+| Camera vs. original DICOM | How much accuracy is lost by photographing the slice? |
+| Time and peak memory on a Pi | Is the model practical on this device? |
+
+Results should be compared with radiologists' annotations.
+
+## 12. Project structure
+
+```text
+LungCare-Pi-Camera/
+├── segment.py              Image loading, inference, camera mode, and output
+├── export_pt.py            Converts a PyTorch checkpoint to TorchScript
+├── config.example.json     Example settings
+├── requirements.txt        Packages, excluding the model runtime
+└── LungCare_Pi_Camera/     Packaged copy of the project, including tests
+    └── tests/
+        └── test_pipeline.py
+```
+
+## 13. Troubleshooting
+
+| Problem | What to do |
+| --- | --- |
+| `module 'torch.jit' has no attribute 'script'` | Run `pip install "torch==2.13.0"` |
+| No package is available for the Pi | Use 64-bit Raspberry Pi OS and Python 3.11 to 3.13 |
+| `Expected binary segmentation [1,1,H,W]` | The model has the wrong output. Use a single-class segmentation model |
+| `Probability output outside [0,1]` | Set `"output_kind": "logits"` |
+| `ROI lies outside image` | Check the coordinates against the original image size |
+| `Camera command did not produce a JPEG` | Run the capture command by itself and check the path |
+| The whole image is marked | Check `mean`, `std`, `output_kind`, and the region of interest |
+| Processing is slow or runs out of memory | Use a smaller model and close other programs |
+
+## 14. Privacy
+
+- Images are not uploaded.
+- Temporary camera pictures are deleted after processing. The overlay, mask, scores, and report are kept.
+- Patient names printed on film or shown on a screen can still appear in the overlay. Remove or cover them before capture.
+- Original files are not changed.
+- Output folders use content fingerprints instead of source filenames, which can contain patient names. This is not full de-identification.
+
+## 15. Limitations
+
+- A photograph of a CT slice has lower quality than the original scan and no reliable Hounsfield units or physical scale.
+- Models trained on original CT data may perform poorly on photographs because of glare, angle, brightness, and focus.
+- Slices are processed separately. The program does not rebuild a 3D scan or match one lesion across slices.
+- Region-of-interest coordinates are entered by hand, and perspective is not corrected.
+- Inference can be slow on a Raspberry Pi 4, depending on the model.
+- Accuracy, speed, and memory use have not yet been reported for this repository.
+
+## 16. Roadmap
+
+- Measure Dice, sensitivity, and false positives on held-out patients
+- Measure inference time and memory use on a Raspberry Pi 4
+- Train or fine-tune with CT images captured by the camera
+- Test lighter models for faster inference
+- Detect the CT slice area automatically
+
+## 17. Related project
+
+[AI LungCare](https://github.com/Dpt1012/LungApp-Project) is a desktop app for symptom screening and lung CT segmentation.
+
+## 18. References
+
+- [ArduCAM SPI camera examples](https://github.com/ArduCAM/RaspberryPi/tree/master/SPI_Camera)
+- [pydicom: working with pixel data](https://pydicom.github.io/pydicom/stable/guides/user/working_with_pixel_data.html)
+- [ONNX Runtime for Python](https://onnxruntime.ai/docs/get-started/with-python)
+- [TorchScript documentation](https://docs.pytorch.org/docs/stable/jit.html)
+- [American Cancer Society: lung nodules](https://www.cancer.org/cancer/types/lung-cancer/detection-diagnosis-staging/lung-nodules.html)
+
+## 19. Author
+
+**Phung Tan Dat**
+Hanoi-Amsterdam High School for the Gifted, Vietnam
+[phungtandat.com](https://www.phungtandat.com/)
